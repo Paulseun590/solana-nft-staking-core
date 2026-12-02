@@ -16,4 +16,8 @@ pub enum ErrorCode {
     FreezePeriodNotElapsed,
     #[msg("Invalid rewards bps")]
     InvalidRewardsBps,
+    #[msg("Invalid total_staked attribute")]
+    InvalidTotalStaked,
+    #[msg("No rewards available to claim yet")]
+    NothingToClaim,
 }

@@ -1,10 +1,13 @@
 use anchor_lang::prelude::*;
-use anchor_spl::{associated_token::AssociatedToken, token_interface::{Mint, TokenAccount, TokenInterface, mint_to_checked, MintToChecked}};
+use anchor_spl::{
+    associated_token::AssociatedToken,
+    token_interface::{mint_to_checked, Mint, MintToChecked, TokenAccount, TokenInterface},
+};
 use mpl_core::{
     ID as MPL_CORE_ID,
     accounts::{BaseAssetV1, BaseCollectionV1},
-    types::{UpdateAuthority, Attribute, Attributes, Plugin, PluginType, FreezeDelegate},
-    instructions::{UpdatePluginV1CpiBuilder},
+    types::{Attribute, Attributes, FreezeDelegate, Plugin, PluginType, UpdateAuthority},
+    instructions::{UpdateCollectionPluginV1CpiBuilder, UpdatePluginV1CpiBuilder},
     fetch_plugin,
 };
 use crate::Config;
@@ -58,9 +61,9 @@ pub struct Unstake<'info> {
     #[account(address = Pubkey::from(MPL_CORE_ID.to_bytes()))]
     pub mpl_core_program: UncheckedAccount<'info>,
 }
-pub fn handler(ctx: Context<Unstake>) -> Result<()> {
 
-    // We start by fetching the existing attributes
+pub fn handler(ctx: Context<Unstake>) -> Result<()> {
+    // 1. Fetch existing asset attributes
     let attributes_fetched: Option<Attributes> = fetch_plugin::<BaseAssetV1, Attributes>(
         &ctx.accounts.asset.to_account_info(),
         PluginType::Attributes,
@@ -68,15 +71,11 @@ pub fn handler(ctx: Context<Unstake>) -> Result<()> {
     .ok()
     .map(|(_, attrs, _)| attrs);
 
-    // If the attributes don't exist, we return an error
     require!(attributes_fetched.is_some(), ErrorCode::AssetNotStaked);
-
     let attributes = attributes_fetched.unwrap();
 
-    // Prepare the Attributes list to update based on the existing attributes
     let mut attributes_list: Vec<Attribute> = Vec::with_capacity(attributes.attribute_list.len());
 
-    // Additional auxiliary variables
     let current_timestamp = Clock::get()?.unix_timestamp;
     let mut staked_timestamp: i64 = 0;
     let mut staked_time: i64 = 0;
@@ -84,21 +83,31 @@ pub fn handler(ctx: Context<Unstake>) -> Result<()> {
     for attribute in &attributes.attribute_list {
         if attribute.key == "staked" {
             require!(attribute.value == "true", ErrorCode::AssetNotStaked);
-        }
-        else if attribute.key == "staked_at" {
-            staked_timestamp = staked_timestamp.checked_add(attribute.value.parse::<i64>().map_err(|_| ErrorCode::InvalidTimestamp)?).ok_or(ErrorCode::InvalidTimestamp)?;
-            // Calculate the time (in seconds) since the asset was staked
-            staked_time = current_timestamp.checked_sub(staked_timestamp).ok_or(ErrorCode::InvalidTimestamp)?;
-            // Staked time in days
-            staked_time = staked_time.checked_div(SECONDS_PER_DAY).ok_or(ErrorCode::InvalidTimestamp)?;
-            require!(staked_time >= ctx.accounts.config.freeze_period as i64, ErrorCode::FreezePeriodNotElapsed);
-        }
-        else {
+        } else if attribute.key == "staked_at" {
+            staked_timestamp = staked_timestamp
+                .checked_add(
+                    attribute
+                        .value
+                        .parse::<i64>()
+                        .map_err(|_| ErrorCode::InvalidTimestamp)?,
+                )
+                .ok_or(ErrorCode::InvalidTimestamp)?;
+            staked_time = current_timestamp
+                .checked_sub(staked_timestamp)
+                .ok_or(ErrorCode::InvalidTimestamp)?;
+            staked_time = staked_time
+                .checked_div(SECONDS_PER_DAY)
+                .ok_or(ErrorCode::InvalidTimestamp)?;
+            require!(
+                staked_time >= ctx.accounts.config.freeze_period as i64,
+                ErrorCode::FreezePeriodNotElapsed
+            );
+        } else {
             attributes_list.push(attribute.clone());
         }
     }
 
-    // Prepare signing seeds for the update authority
+    // Signer seeds for update_authority PDA
     let collection_key = ctx.accounts.collection.key();
     let signer_seeds = &[
         b"update_authority",
@@ -106,9 +115,7 @@ pub fn handler(ctx: Context<Unstake>) -> Result<()> {
         &[ctx.bumps.update_authority],
     ];
 
-    // Now we update the asset Atributes Plugin (with the existing attributes, including the Staking attributes with reset values)
-
-    // Add the Staking attributes first (reset values)
+    // 2. Reset staking attributes on the Asset
     attributes_list.push(Attribute {
         key: "staked".to_string(),
         value: "false".to_string(),
@@ -119,28 +126,64 @@ pub fn handler(ctx: Context<Unstake>) -> Result<()> {
     });
 
     UpdatePluginV1CpiBuilder::new(&ctx.accounts.mpl_core_program.to_account_info())
-    .asset(&ctx.accounts.asset.to_account_info())
-    .collection(Some(&ctx.accounts.collection.to_account_info()))
-    .payer(&ctx.accounts.owner.to_account_info())
-    .authority(Some(&ctx.accounts.update_authority.to_account_info()))
-    .system_program(&ctx.accounts.system_program.to_account_info())
-    .plugin(Plugin::Attributes(Attributes { attribute_list: attributes_list }))
-    .invoke_signed(&[signer_seeds])?;
+        .asset(&ctx.accounts.asset.to_account_info())
+        .collection(Some(&ctx.accounts.collection.to_account_info()))
+        .payer(&ctx.accounts.owner.to_account_info())
+        .authority(Some(&ctx.accounts.update_authority.to_account_info()))
+        .system_program(&ctx.accounts.system_program.to_account_info())
+        .plugin(Plugin::Attributes(Attributes { attribute_list: attributes_list }))
+        .invoke_signed(&[signer_seeds])?;
 
-    // And we Thaw the asset (update the FreezeDelegate Plugin to false)
+    // 3. Thaw the asset (FreezeDelegate -> frozen: false)
     UpdatePluginV1CpiBuilder::new(&ctx.accounts.mpl_core_program.to_account_info())
-    .asset(&ctx.accounts.asset.to_account_info())
-    .collection(Some(&ctx.accounts.collection.to_account_info()))
-    .payer(&ctx.accounts.owner.to_account_info())
-    .authority(Some(&ctx.accounts.update_authority.to_account_info()))
-    .system_program(&ctx.accounts.system_program.to_account_info())
-    .plugin(Plugin::FreezeDelegate(FreezeDelegate { frozen: false }))
-    .invoke_signed(&[signer_seeds])?;
+        .asset(&ctx.accounts.asset.to_account_info())
+        .collection(Some(&ctx.accounts.collection.to_account_info()))
+        .payer(&ctx.accounts.owner.to_account_info())
+        .authority(Some(&ctx.accounts.update_authority.to_account_info()))
+        .system_program(&ctx.accounts.system_program.to_account_info())
+        .plugin(Plugin::FreezeDelegate(FreezeDelegate { frozen: false }))
+        .invoke_signed(&[signer_seeds])?;
 
-    // Finally, we want to mint rewards to the user
+    // 4. Decrement "total_staked" on the Collection Attributes plugin
+    let (_, col_attrs, _) = fetch_plugin::<BaseCollectionV1, Attributes>(
+        &ctx.accounts.collection.to_account_info(),
+        PluginType::Attributes,
+    )
+    .map_err(|_| ErrorCode::InvalidTotalStaked)?;
 
-    // Calculate the amount
-    let amount =(staked_time as u64)
+    let mut col_attrs_list: Vec<Attribute> = Vec::with_capacity(col_attrs.attribute_list.len());
+    let mut found_total_staked = false;
+
+    for attr in &col_attrs.attribute_list {
+        if attr.key == "total_staked" {
+            let current_total = attr
+                .value
+                .parse::<u64>()
+                .map_err(|_| ErrorCode::InvalidTotalStaked)?;
+            let new_total = current_total
+                .checked_sub(1)
+                .ok_or(ErrorCode::InvalidTotalStaked)?;
+            col_attrs_list.push(Attribute {
+                key: "total_staked".to_string(),
+                value: new_total.to_string(),
+            });
+            found_total_staked = true;
+        } else {
+            col_attrs_list.push(attr.clone());
+        }
+    }
+    require!(found_total_staked, ErrorCode::InvalidTotalStaked);
+
+    UpdateCollectionPluginV1CpiBuilder::new(&ctx.accounts.mpl_core_program.to_account_info())
+        .collection(&ctx.accounts.collection.to_account_info())
+        .payer(&ctx.accounts.owner.to_account_info())
+        .authority(Some(&ctx.accounts.update_authority.to_account_info()))
+        .system_program(&ctx.accounts.system_program.to_account_info())
+        .plugin(Plugin::Attributes(Attributes { attribute_list: col_attrs_list }))
+        .invoke_signed(&[signer_seeds])?;
+
+    // 5. Mint rewards to user_rewards_ata
+    let amount = (staked_time as u64)
         .checked_mul(ctx.accounts.config.rewards_bps as u64)
         .ok_or(ErrorCode::InvalidRewardsBps)?
         .checked_mul(10u64.pow(ctx.accounts.rewards_mint.decimals as u32))
@@ -148,7 +191,6 @@ pub fn handler(ctx: Context<Unstake>) -> Result<()> {
         .checked_div(10000u64)
         .ok_or(ErrorCode::InvalidRewardsBps)?;
 
-    // Prepare signer seeds for config PDA
     let config_seeds = &[
         b"config",
         collection_key.as_ref(),
